@@ -234,15 +234,83 @@ function converterDataTally(texto) {
   return null;
 }
 
+// "05/05/2025" ou "2025-05-05T00:55:36.000Z" -> "2025-05-05"
+function converterDataISO(texto) {
+  if (typeof texto !== 'string') return null;
+  const iso = texto.match(/^(\d{4}-\d{2}-\d{2})T/);
+  if (iso) return iso[1];
+  return converterDataTally(texto);
+}
+
+// "Descrição" -> "descricao" (minusculo, sem acento)
+function normalizarLabel(texto) {
+  return String(texto || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+// O Tally manda fields como ARRAY de { key, label, type, value, options }.
+// Devolve o value do campo cujo label bate (ou null).
+function valorDoCampo(fields, labelProcurado) {
+  if (!Array.isArray(fields)) return null;
+  const alvo = normalizarLabel(labelProcurado);
+  const campo = fields.find((f) => normalizarLabel(f && f.label) === alvo);
+  return campo ? campo.value : null;
+}
+
+// Dropdown vem como array de ids; o texto legivel esta em options.
+function textoDoDropdown(campo) {
+  if (!campo) return null;
+  const valor = campo.value;
+  const id = Array.isArray(valor) ? valor[0] : valor;
+  if (id === null || id === undefined) return null;
+
+  const opcoes = Array.isArray(campo.options) ? campo.options : [];
+  const opcao = opcoes.find((o) => o && o.id === id);
+  return opcao ? opcao.text : String(id);
+}
+
+function campoPorLabel(fields, labelProcurado) {
+  if (!Array.isArray(fields)) return null;
+  const alvo = normalizarLabel(labelProcurado);
+  return fields.find((f) => normalizarLabel(f && f.label) === alvo) || null;
+}
+
+// "Entrada" -> "entrada" | "Saída" -> "saida"
+function normalizarTipo(texto) {
+  const limpo = normalizarLabel(texto);
+  if (limpo === 'entrada') return 'entrada';
+  if (limpo === 'saida') return 'saida';
+  return null;
+}
+
 app.post('/webhooks/tally', async (req, res) => {
   const corpo = req.body || {};
   const dados = corpo.data || {};
-  const campos = dados.fields || {};
+  const fields = dados.fields;
 
-  const submissionId = dados.submissionId;
-  const valor = converterValorTally(campos.valor);
-  const dataLancamento = converterDataTally(campos.data);
-  const descricao = typeof campos.descricao === 'string' ? campos.descricao.trim() : '';
+  const submissionId = dados.submissionId || dados.responseId;
+
+  const campoValor = campoPorLabel(fields, 'Valor');
+  const campoDescricao = campoPorLabel(fields, 'Descrição');
+  const campoTipo = campoPorLabel(fields, 'Tipo de lançamento');
+  const campoData = campoPorLabel(fields, 'Data');
+
+  const valor = converterValorTally(campoValor ? campoValor.value : null);
+  const descricao =
+    campoDescricao && typeof campoDescricao.value === 'string'
+      ? campoDescricao.value.trim()
+      : '';
+
+  // O formulario nao tem campo de data: usa a data de envio do Tally.
+  const dataLancamento =
+    converterDataISO(campoData ? campoData.value : null) ||
+    converterDataISO(dados.createdAt) ||
+    converterDataISO(corpo.createdAt);
+
+  const tipo = normalizarTipo(textoDoDropdown(campoTipo)) || 'saida';
 
   const camposInvalidos = [];
   if (typeof submissionId !== 'string' || submissionId.trim() === '') {
@@ -270,7 +338,7 @@ app.post('/webhooks/tally', async (req, res) => {
           usuario_id: 1,
           conta_id: 1,
           categoria_id: 1,
-          tipo: 'saida',
+          tipo,
           valor,
           data_lancamento: dataLancamento,
           descricao,
