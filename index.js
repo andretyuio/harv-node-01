@@ -194,6 +194,107 @@ app.get('/transacoes', async (req, res) => {
   }
 });
 
+// --- conversoes do formato do Tally -------------------------------------
+
+// "1.250,80" -> 1250.8 | "1250.80" -> 1250.8 | "1,250.80" -> 1250.8
+function converterValorTally(texto) {
+  if (typeof texto === 'number') return texto;
+  if (typeof texto !== 'string') return NaN;
+
+  let limpo = texto.trim().replace(/[R$\s]/g, '');
+  if (limpo === '') return NaN;
+
+  const temVirgula = limpo.includes(',');
+  const temPonto = limpo.includes('.');
+
+  if (temVirgula && temPonto) {
+    // o separador que aparece por ultimo e o decimal
+    if (limpo.lastIndexOf(',') > limpo.lastIndexOf('.')) {
+      limpo = limpo.replace(/\./g, '').replace(',', '.');
+    } else {
+      limpo = limpo.replace(/,/g, '');
+    }
+  } else if (temVirgula) {
+    limpo = limpo.replace(',', '.');
+  }
+
+  return Number(limpo);
+}
+
+// "05/05/2025" -> "2025-05-05" | "2025-05-05" -> "2025-05-05"
+function converterDataTally(texto) {
+  if (typeof texto !== 'string') return null;
+  const limpo = texto.trim();
+
+  const br = limpo.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (br) return `${br[3]}-${br[2]}-${br[1]}`;
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(limpo)) return limpo;
+
+  return null;
+}
+
+app.post('/webhooks/tally', async (req, res) => {
+  const corpo = req.body || {};
+  const dados = corpo.data || {};
+  const campos = dados.fields || {};
+
+  const submissionId = dados.submissionId;
+  const valor = converterValorTally(campos.valor);
+  const dataLancamento = converterDataTally(campos.data);
+  const descricao = typeof campos.descricao === 'string' ? campos.descricao.trim() : '';
+
+  const camposInvalidos = [];
+  if (typeof submissionId !== 'string' || submissionId.trim() === '') {
+    camposInvalidos.push('submissionId');
+  }
+  if (!Number.isFinite(valor) || valor <= 0) camposInvalidos.push('valor');
+  if (!ehDataValida(dataLancamento)) camposInvalidos.push('data');
+  if (descricao === '') camposInvalidos.push('descricao');
+
+  if (camposInvalidos.length > 0) {
+    return res.status(400).json({ erro: 'campos_invalidos', campos: camposInvalidos });
+  }
+
+  if (!db) {
+    return responderErroBanco(res, 'webhook-tally:sem-conexao', 'Supabase nao configurado');
+  }
+
+  try {
+    // upsert com onConflict: o indice unico em submissao_tally decide.
+    // ignoreDuplicates -> ON CONFLICT DO NOTHING; reenvio nao cria linha nova.
+    const { data, error } = await db
+      .from('lancamentos')
+      .upsert(
+        {
+          usuario_id: 1,
+          conta_id: 1,
+          categoria_id: 1,
+          tipo: 'saida',
+          valor,
+          data_lancamento: dataLancamento,
+          descricao,
+          submissao_tally: submissionId,
+        },
+        { onConflict: 'submissao_tally', ignoreDuplicates: true }
+      )
+      .select('lancamento_id');
+
+    if (error) {
+      return responderErroBanco(res, 'webhook-tally:upsert', error);
+    }
+
+    const duplicado = !data || data.length === 0;
+
+    return res.status(201).json({
+      duplicado,
+      lancamento_id: duplicado ? null : data[0].lancamento_id,
+    });
+  } catch (erro) {
+    return responderErroBanco(res, 'webhook-tally:excecao', erro);
+  }
+});
+
 // Rota inexistente responde JSON, nao HTML do Express.
 app.use((req, res) => {
   res.status(404).json({ erro: 'rota_nao_encontrada' });
